@@ -113,9 +113,23 @@ export const OP_TABLE = Object.freeze({
     method: 'upload',
     wires: ['agentId', 'request'],
   },
+  'commands.execute': {
+    namespace: 'commands',
+    method: 'execute',
+    wires: ['agentId', 'line', 'submittedAttachments'],
+  },
+  'permissionPresets.catalog': {
+    namespace: 'permissionPresets',
+    method: 'catalog',
+  },
+  'permissionPresets.set': {
+    namespace: 'permissionPresets',
+    method: 'set',
+    param: 'request',
+  },
 });
 
-export const LOCAL_OPS = Object.freeze(new Set(['harness.info']));
+export const LOCAL_OPS = Object.freeze(new Set(['harness.info', 'workspace.readFile', 'session.exportLog']));
 export const ALLOWED_OPS = Object.freeze(new Set([...Object.keys(OP_TABLE), ...LOCAL_OPS]));
 export const STREAM_OPS = Object.freeze(
   new Set(Object.entries(OP_TABLE).filter(([, v]) => v.stream).map(([k]) => k)),

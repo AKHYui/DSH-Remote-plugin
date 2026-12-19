@@ -102,7 +102,14 @@ test('the op allowlist and the op table agree', () => {
   // namespace/method pair" property survives the table growing beyond `session`.
   // `workspace` is here only for the two archive calls: the registry owns the
   // archived set, so the list has to read it and the phone has to write it.
-  const ALLOWED_NAMESPACES = new Set(['session', 'userQuestions', 'fileUploads', 'workspace']);
+  const ALLOWED_NAMESPACES = new Set([
+    'session',
+    'userQuestions',
+    'fileUploads',
+    'workspace',
+    'commands',
+    'permissionPresets',
+  ]);
 
   for (const op of Object.keys(OP_TABLE)) {
     assert.ok(ALLOWED_OPS.has(op), `${op} must be in ALLOWED_OPS`);

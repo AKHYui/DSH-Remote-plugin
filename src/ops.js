@@ -5,6 +5,10 @@
  * nothing else can be reached from the relay.
  */
 
+import { readFileSync, statSync } from 'node:fs';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
 import { ERROR, LOCAL_OPS, OP_TABLE, STREAM_OPS } from './protocol.js';
 
 export class OpError extends Error {
@@ -63,7 +67,16 @@ export function wireArgs(entry, args) {
   return { [entry.param]: args ?? {} };
 }
 
-export function createOps({ gateway, config, log, harness = {}, connection = null }) {
+export function createOps({
+  gateway,
+  config,
+  log,
+  harness = {},
+  connection = null,
+  llm = null,
+  agentDefaultModel = null,
+  getService = null,
+}) {
   const startedAt = Date.now();
   let gatewayFailureLogged = false;
   let peer = null;
@@ -271,7 +284,224 @@ export function createOps({ gateway, config, log, harness = {}, connection = nul
     );
   }
 
+  async function fallbackModelCatalog() {
+    const llmService = typeof llm === 'function' ? llm() : llm;
+    if (!llmService || typeof llmService.listProviders !== 'function' || typeof llmService.listModels !== 'function') {
+      return null;
+    }
+    const providers = await llmService.listProviders();
+    const groups = [];
+    for (const provider of providers ?? []) {
+      const id = String(provider?.id ?? '');
+      if (!id) continue;
+      const models = await llmService.listModels(id);
+      if (!Array.isArray(models) || models.length === 0) continue;
+      const detailedModels = await Promise.all(
+        models.map(async (m) => {
+          let reasoning;
+          if (typeof llmService.resolveModelInfo === 'function') {
+            try {
+              const info = await llmService.resolveModelInfo(id, String(m.id));
+              if (info?.reasoning) reasoning = info.reasoning;
+            } catch {
+              /* optional metadata */
+            }
+          }
+          return {
+            id: String(m.id),
+            name: String(m.name || m.id),
+            ...(m.description ? { description: m.description } : {}),
+            ...(m.inputModalities ? { inputModalities: m.inputModalities } : {}),
+            ...(m.badge ? { badge: m.badge } : {}),
+            ...(reasoning ? { reasoning } : {}),
+          };
+        }),
+      );
+      groups.push({
+        id,
+        name: String(provider.displayName || provider.name || id),
+        models: detailedModels,
+      });
+    }
+    const defaultService = typeof agentDefaultModel === 'function' ? agentDefaultModel() : agentDefaultModel;
+    let defaultSelection = null;
+    if (defaultService && typeof defaultService.currentSelection === 'function') {
+      try {
+        defaultSelection = defaultService.currentSelection();
+      } catch {
+        defaultSelection = null;
+      }
+    }
+    return {
+      groups,
+      ...(defaultSelection ? { default: defaultSelection } : {}),
+    };
+  }
+
+  const MAX_READ_BYTES = 5 * 1024 * 1024;
+
+  function guessMimeType(filePath) {
+    const ext = extname(filePath).toLowerCase();
+    switch (ext) {
+      case '.png': return 'image/png';
+      case '.jpg':
+      case '.jpeg': return 'image/jpeg';
+      case '.webp': return 'image/webp';
+      case '.gif': return 'image/gif';
+      case '.bmp': return 'image/bmp';
+      case '.pdf': return 'application/pdf';
+      case '.md': return 'text/markdown';
+      case '.json': return 'application/json';
+      case '.csv': return 'text/csv';
+      case '.html':
+      case '.htm': return 'text/html';
+      case '.xml': return 'text/xml';
+      case '.txt':
+      case '.log':
+      case '.yaml':
+      case '.yml':
+      case '.toml':
+      case '.ini':
+      case '.py':
+      case '.js':
+      case '.ts':
+      case '.dart':
+      case '.sh':
+      case '.ps1':
+      case '.css':
+      case '.sql':
+        return 'text/plain';
+      case '.zip': return 'application/zip';
+      default: return 'application/octet-stream';
+    }
+  }
+
+  function readWorkspaceFile(args = {}) {
+    assertSessionAllowed('workspace.readFile', args);
+    const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
+    if (!rawPath) {
+      throw new OpError(ERROR.BAD_ARGS, 'path is required');
+    }
+    const baseCwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : process.cwd();
+    const targetPath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(baseCwd, rawPath);
+
+    let st;
+    try {
+      st = statSync(targetPath);
+    } catch (error) {
+      throw new OpError(ERROR.BAD_ARGS, `file not found: ${rawPath} (${error.message})`);
+    }
+    if (!st.isFile()) {
+      throw new OpError(ERROR.BAD_ARGS, `not a regular file: ${rawPath}`);
+    }
+    const limit = Math.min(Number(args.maxBytes) || MAX_READ_BYTES, MAX_READ_BYTES);
+    if (st.size > limit) {
+      throw new OpError(
+        ERROR.BAD_ARGS,
+        `file is too large (${st.size} bytes; max ${limit} bytes)`,
+      );
+    }
+
+    const buf = readFileSync(targetPath);
+    return {
+      name: basename(targetPath),
+      path: targetPath,
+      size: buf.length,
+      mimeType: guessMimeType(targetPath),
+      encoding: 'base64',
+      data: buf.toString('base64'),
+    };
+  }
+
+  async function loadSessionExportMod() {
+    try {
+      return await import('@deepseek-ai/dsh-session-log-export');
+    } catch {
+      /* not in plugin node_modules */
+    }
+    if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+      const asarPath = join(
+        process.resourcesPath,
+        'app.asar',
+        'dsh',
+        'node_modules',
+        '@deepseek-ai',
+        'dsh-session-log-export',
+        'lib',
+        'index.js',
+      );
+      return await import(pathToFileURL(asarPath).href);
+    }
+    return null;
+  }
+
+  async function exportSessionLog(args = {}, signal) {
+    assertSessionAllowed('session.exportLog', args);
+    const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+    if (!sessionId) throw new OpError(ERROR.BAD_ARGS, 'sessionId is required');
+
+    const svc = typeof getService === 'function' ? getService : () => null;
+    const sessionPersistence = svc('sessionPersistence');
+    const sessionQuery = svc('sessionQuery');
+    const attachments = svc('attachments');
+    const sessions = svc('sessions');
+    if (!sessionPersistence || !sessionQuery || !sessions) {
+      throw new OpError(ERROR.GATEWAY_INTERNAL, 'session log export services are unavailable');
+    }
+
+    let mod;
+    try {
+      mod = await loadSessionExportMod();
+    } catch (error) {
+      throw new OpError(ERROR.GATEWAY_INTERNAL, `cannot load session export helper: ${error.message}`);
+    }
+    if (!mod) {
+      throw new OpError(ERROR.GATEWAY_INTERNAL, 'session log export helper is unavailable');
+    }
+
+    const deps = { sessionQuery, sessionPersistence, attachments, sessions };
+    const abortSig = signal ?? new AbortController().signal;
+    await mod.flushLiveSessionLog(deps, sessionId, abortSig);
+    const rootContent = await mod.readSessionLogText(sessionPersistence, sessionId, abortSig);
+    if (rootContent === undefined) {
+      throw new OpError(ERROR.BAD_ARGS, `session ${sessionId} not found`);
+    }
+
+    const stream = mod.streamSessionLogZip(
+      deps,
+      rootContent,
+      sessionId,
+      args.descendants === true,
+      mod.DEFAULT_SESSION_LOG_COMPRESSION_LEVEL ?? 6,
+      abortSig,
+    );
+    const reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_READ_BYTES) {
+        await reader.cancel();
+        throw new OpError(ERROR.BAD_ARGS, `exported zip exceeds max size (${MAX_READ_BYTES} bytes)`);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    const buf = Buffer.concat(chunks, total);
+    return {
+      name: mod.sessionLogZipFilename(sessionId),
+      size: buf.length,
+      mimeType: 'application/zip',
+      encoding: 'base64',
+      data: buf.toString('base64'),
+    };
+  }
+
   async function run(op, args = {}, signal) {
+    if (op === 'harness.info') return localInfo();
+    if (op === 'workspace.readFile') return readWorkspaceFile(args);
+    if (op === 'session.exportLog') return await exportSessionLog(args, signal);
     if (LOCAL_OPS.has(op)) return localInfo();
 
     const entry = OP_TABLE[op];
@@ -324,6 +554,17 @@ export function createOps({ gateway, config, log, harness = {}, connection = nul
       // nothing to remove" apart from "the new code is not running yet".
       return { ...filtered, archivedSessionIds: [...archived].sort() };
     } catch (error) {
+      if (op === 'model.catalog') {
+        const msg = String(error?.code ?? '') + ' ' + String(error?.message ?? '');
+        if (/invocation-unavailable|not found|no active Remote method/i.test(msg)) {
+          try {
+            const fallback = await fallbackModelCatalog();
+            if (fallback !== null) return fallback;
+          } catch (fallbackErr) {
+            log.debug(`fallback model.catalog failed: ${fallbackErr.message}`);
+          }
+        }
+      }
       const mapped = mapGatewayError(error, signal);
       if (mapped.code === ERROR.REMOTE_ERROR) noteGatewayFailure(mapped);
       throw mapped;

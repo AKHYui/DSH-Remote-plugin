@@ -83,6 +83,9 @@ export function createBridge({
     log,
     harness,
     connection: () => serviceOf(ctx, 'connection'),
+    llm: () => serviceOf(ctx, 'llm'),
+    agentDefaultModel: () => serviceOf(ctx, 'agentDefaultModel'),
+    getService: (name) => serviceOf(ctx, name),
   });
 
   const events = createEvents({ log });

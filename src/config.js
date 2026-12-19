@@ -7,8 +7,13 @@
  * so tests and the simulator can drive it without touching a profile.
  */
 
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+
 const TRUE = new Set(['1', 'true', 'yes', 'on']);
 const FALSE = new Set(['0', 'false', 'no', 'off']);
+const TLS_MODES = new Set(['', 'public', 'self-signed', 'http']);
 
 export const DEFAULT_CONFIG = Object.freeze({
   serverUrl: '',
@@ -21,8 +26,14 @@ export const DEFAULT_CONFIG = Object.freeze({
   heartbeatMs: 30_000,
   approvalTimeoutMs: 90_000,
   allowedSessions: [],
+  tlsMode: '',
   allowInsecure: false,
+  allowInsecureTls: false,
   tlsCaFile: '',
+  tlsCaPem: '',
+  configUiEnabled: false,
+  configUiHost: '127.0.0.1',
+  configUiPort: 18443,
   logLevel: 'info',
   // Archived Sessions are dropped from `session.list` before the phone sees them:
   // the desktop keeps them behind its own archive UI, and the phone has no way to
@@ -47,8 +58,14 @@ const ENV_KEYS = Object.freeze({
   approvalTimeoutMs: 'DSH_REMOTE_BRIDGE_APPROVAL_TIMEOUT_MS',
   allowedSessions: 'DSH_REMOTE_BRIDGE_ALLOWED_SESSIONS',
   hideArchivedSessions: 'DSH_REMOTE_BRIDGE_HIDE_ARCHIVED_SESSIONS',
+  tlsMode: 'DSH_REMOTE_BRIDGE_TLS_MODE',
   allowInsecure: 'DSH_REMOTE_BRIDGE_ALLOW_INSECURE',
+  allowInsecureTls: 'DSH_REMOTE_BRIDGE_ALLOW_INSECURE_TLS',
   tlsCaFile: 'DSH_REMOTE_BRIDGE_TLS_CA_FILE',
+  tlsCaPem: 'DSH_REMOTE_BRIDGE_TLS_CA_PEM',
+  configUiEnabled: 'DSH_REMOTE_BRIDGE_CONFIG_UI_ENABLED',
+  configUiHost: 'DSH_REMOTE_BRIDGE_CONFIG_UI_HOST',
+  configUiPort: 'DSH_REMOTE_BRIDGE_CONFIG_UI_PORT',
   logLevel: 'DSH_REMOTE_BRIDGE_LOG_LEVEL',
   debugLog: 'DSH_REMOTE_BRIDGE_DEBUG_LOG',
 });
@@ -80,15 +97,38 @@ function readList(value) {
   return undefined;
 }
 
+export function defaultConfigFilePath(env = process.env) {
+  if (env?.DSH_REMOTE_BRIDGE_CONFIG_FILE) return env.DSH_REMOTE_BRIDGE_CONFIG_FILE;
+  return join(homedir(), '.dsh-remote-bridge', 'config.json');
+}
+
+export function loadStoredConfig(filePath = defaultConfigFilePath()) {
+  if (!filePath || !existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredConfig(filePath, data) {
+  const target = filePath || defaultConfigFilePath();
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  return target;
+}
+
 /**
- * Merge defaults, profile config and environment overrides.
+ * Merge defaults, profile config, GUI-stored config and environment overrides.
  *
- * @returns {{config: object, problems: string[], sources: object}}
+ * @returns {{config: object, problems: string[], fatal: string[], sources: object}}
  */
-export function resolveConfig(rawConfig = {}, env = {}) {
+export function resolveConfig(rawConfig = {}, env = {}, storedConfig = {}) {
   const problems = [];
   const sources = {};
   const raw = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
+  const stored = storedConfig && typeof storedConfig === 'object' ? storedConfig : {};
   const config = { ...DEFAULT_CONFIG };
 
   for (const key of Object.keys(DEFAULT_CONFIG)) {
@@ -99,6 +139,9 @@ export function resolveConfig(rawConfig = {}, env = {}) {
     if (envValue !== undefined && envValue !== '') {
       value = envValue;
       sources[key] = 'env';
+    } else if (stored[key] !== undefined && stored[key] !== '') {
+      value = stored[key];
+      sources[key] = 'gui';
     } else if (raw[key] !== undefined && raw[key] !== '') {
       value = raw[key];
       sources[key] = 'profile';
@@ -111,14 +154,17 @@ export function resolveConfig(rawConfig = {}, env = {}) {
       case 'reconnect':
       case 'reconnectOnReplaced':
       case 'hideArchivedSessions':
-      case 'allowInsecure': {
+      case 'allowInsecure':
+      case 'allowInsecureTls':
+      case 'configUiEnabled': {
         const bool = readBool(value);
         if (bool === undefined) problems.push(`${key}: expected a boolean, got ${JSON.stringify(value)}`);
         else config[key] = bool;
         break;
       }
       case 'heartbeatMs':
-      case 'approvalTimeoutMs': {
+      case 'approvalTimeoutMs':
+      case 'configUiPort': {
         const int = readInt(value);
         if (int === undefined) problems.push(`${key}: expected an integer, got ${JSON.stringify(value)}`);
         else config[key] = int;
@@ -130,13 +176,23 @@ export function resolveConfig(rawConfig = {}, env = {}) {
         else config.allowedSessions = list;
         break;
       }
+      case 'tlsMode': {
+        const mode = String(value).trim().toLowerCase();
+        if (!TLS_MODES.has(mode)) problems.push(`tlsMode: expected public, self-signed or http, got ${JSON.stringify(value)}`);
+        else config.tlsMode = mode;
+        break;
+      }
       default:
         config[key] = String(value);
     }
   }
 
+  if (config.tlsMode === 'http') {
+    config.allowInsecure = true;
+  }
+
   if (!config.serverUrl) {
-    problems.push('serverUrl is empty: set it in the profile patch or DSH_REMOTE_BRIDGE_SERVER_URL');
+    problems.push('serverUrl is empty: set it in the Web UI, profile patch or DSH_REMOTE_BRIDGE_SERVER_URL');
   } else {
     let parsed;
     try {
@@ -145,10 +201,16 @@ export function resolveConfig(rawConfig = {}, env = {}) {
       problems.push(`serverUrl is not a valid URL: ${config.serverUrl}`);
     }
     if (parsed) {
+      if (config.tlsMode === 'http') {
+        if (parsed.protocol === 'https:' || parsed.protocol === 'wss:') parsed.protocol = 'ws:';
+      } else if (config.tlsMode === 'public' || config.tlsMode === 'self-signed') {
+        if (parsed.protocol === 'http:' || parsed.protocol === 'ws:') parsed.protocol = 'wss:';
+      }
+
       const secure = parsed.protocol === 'wss:' || parsed.protocol === 'https:';
       if (!secure && !config.allowInsecure) {
         problems.push(
-          `serverUrl must use wss:// (got ${parsed.protocol}//) — set allowInsecure only for local development`,
+          `serverUrl must use wss:// (got ${parsed.protocol}//) — set allowInsecure or tlsMode=http only for local development`,
         );
       } else if (!secure) {
         problems.push('WARNING: allowInsecure is on; the connector token will travel in clear text');
@@ -156,7 +218,17 @@ export function resolveConfig(rawConfig = {}, env = {}) {
       if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
       if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
       config.serverUrl = parsed.toString();
+
+      if (!config.tlsMode) {
+        if (!secure) config.tlsMode = 'http';
+        else if (config.tlsCaFile || config.tlsCaPem || config.allowInsecureTls) config.tlsMode = 'self-signed';
+        else config.tlsMode = 'public';
+      }
     }
+  }
+
+  if (config.allowInsecureTls) {
+    problems.push('WARNING: allowInsecureTls is on; TLS certificate verification is disabled');
   }
 
   if (!config.connectorToken) {

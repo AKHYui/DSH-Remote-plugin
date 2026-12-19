@@ -95,6 +95,9 @@ const REMOTE_DESCRIPTORS = {
   // `stopActivity`, which is why a plain archive call declares only the request.
   'workspace.archiveSession': ['request'],
   'workspace.unarchiveSession': ['request'],
+  'commands.execute': ['agentId', 'line', 'submittedAttachments'],
+  'permissionPresets.catalog': [],
+  'permissionPresets.set': ['request'],
   // Not forwarded by the relay, but read by `session.list` to learn which
   // Sessions the desktop archived. It declares no parameters.
   'workspace.follow': [],
@@ -131,6 +134,7 @@ test('every forwarded op satisfies its real gateway argument descriptor', async 
   const ARGS_BY_OP = {
     'userQuestions.answer': { agentId: 's', callId: 'c', answer: { answers: [] } },
     'fileUploads.upload': { agentId: 's', request: { data: 'AAAA', name: 'note.txt' } },
+    'commands.execute': { agentId: 's', line: '/compact', submittedAttachments: [] },
   };
 
   const ops = createOps({ gateway, config: makeConfig(), log: createMemoryLogger() });

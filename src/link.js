@@ -41,51 +41,71 @@ export function backoffDelay(attempt, random = Math.random) {
   return Math.max(BACKOFF_BASE_MS, Math.round(exponential - spread + random() * spread * 2));
 }
 
-/** CA files already merged into the process trust store. */
+/** CA files / PEMs already merged into the process trust store. */
 const installedCaFiles = new Set();
+const installedCaPems = new Set();
 
-/**
- * Trust a private CA at runtime.
- *
- * The WHATWG `WebSocket` takes no TLS options, so a relay behind a certificate
- * from an internal CA can only be reached by extending the process-wide default
- * trust store. `tls.setDefaultCACertificates()` (Node >= 22) does exactly that,
- * with no dependency and no restart — unlike `NODE_EXTRA_CA_CERTS`, which is read
- * once at process start.
- *
- * @returns {boolean} whether the CA is known to be installed.
- */
-export function applyCustomCa(config, log) {
-  const caFile = config?.tlsCaFile;
-  if (!caFile) return false;
-  if (installedCaFiles.has(caFile)) return true;
-
+function mergeCaPem(pem, label, log) {
   if (typeof setDefaultCACertificates !== 'function' || typeof getCACertificates !== 'function') {
     log.error(
-      `tlsCaFile is set but this Node build has no tls.setDefaultCACertificates(); ` +
-        `set NODE_EXTRA_CA_CERTS=${caFile} and restart DSH instead`,
+      `${label} is set but this Node build has no tls.setDefaultCACertificates(); ` +
+        'set NODE_EXTRA_CA_CERTS and restart DSH instead',
     );
     return false;
   }
+  try {
+    setDefaultCACertificates([...getCACertificates('default'), pem]);
+    return true;
+  } catch (error) {
+    log.error(`${label} was rejected by the TLS layer: ${error.message}`);
+    return false;
+  }
+}
+
+/**
+ * Trust a private CA at runtime (from `tlsCaPem` or `tlsCaFile`), or warn if
+ * `allowInsecureTls` is enabled.
+ *
+ * @returns {boolean} whether a custom CA is known to be installed.
+ */
+export function applyCustomCa(config, log) {
+  if (config?.allowInsecureTls) {
+    if (process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0') {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+      log.warn('allowInsecureTls is enabled: TLS certificate verification is disabled');
+    }
+  }
+
+  let installed = false;
+  const caPem = typeof config?.tlsCaPem === 'string' ? config.tlsCaPem.trim() : '';
+  if (caPem) {
+    if (installedCaPems.has(caPem)) {
+      installed = true;
+    } else if (mergeCaPem(caPem, 'tlsCaPem', log)) {
+      installedCaPems.add(caPem);
+      log.info('trusting the inline CA certificate from tlsCaPem');
+      installed = true;
+    }
+  }
+
+  const caFile = config?.tlsCaFile;
+  if (!caFile) return installed;
+  if (installedCaFiles.has(caFile)) return true;
 
   let pem;
   try {
     pem = readFileSync(caFile, 'utf8');
   } catch (error) {
     log.error(`tlsCaFile ${caFile} could not be read: ${error.message}`);
-    return false;
+    return installed;
   }
 
-  try {
-    setDefaultCACertificates([...getCACertificates('default'), pem]);
-  } catch (error) {
-    log.error(`tlsCaFile ${caFile} was rejected by the TLS layer: ${error.message}`);
-    return false;
+  if (mergeCaPem(pem, `tlsCaFile ${caFile}`, log)) {
+    installedCaFiles.add(caFile);
+    log.info(`trusting the certificate authority in ${caFile}`);
+    return true;
   }
-
-  installedCaFiles.add(caFile);
-  log.info(`trusting the certificate authority in ${caFile}`);
-  return true;
+  return installed;
 }
 
 export function createLink({
