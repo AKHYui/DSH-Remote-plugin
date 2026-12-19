@@ -7,7 +7,7 @@ DeepSeek Harness 桌面插件：把运行 DSH 的那台机器通过一条**出�
 
 - 装在**运行 DSH 的宿主机**上（不是中继服务器），由 DSH 加载为插件。
 - 链路：手机 App → 中继 → 本插件 → DSH。插件是**主动拨号方**。
-- 提供的能力：列会话、跟随实时事件流、发送消息（文本 / 内嵌图片 / 上传文件换 `receiptId`）、切换模型、中止回合、代答审批与 `ask_user_question` 提问。
+- 提供的能力：列会话、跟随实时事件流、发送消息（文本 / 内嵌图片 / 上传文件换 `receiptId`）、切换模型与思考强度（兼容 DSH 新版 `ctx.llm`）、中止回合、代答审批与 `ask_user_question` 提问、读取产物文件（`workspace.readFile`）、执行 Slash 指令（`commands.execute`）、切换权限预设（`permissionPresets.*`）及导出会话日志 ZIP（`session.exportLog`）。
 - 前置条件：一个已部署的中继（[DSH-Remote-backend](https://github.com/AKHYui/DSH-Remote-backend)）以及它签发的连接器令牌。
 - 安全边界：**持有手机令牌的人等价于能在这台机器上执行命令**，中继与手机令牌请按同一敏感级别对待。
 
@@ -61,37 +61,13 @@ dsh plugin --profile desktop add link:/opt/dsh-remote-bridge
 
 > Windows: 目录可放任意位置（例 `D:\dsh-remote-bridge`），`link:` 用该目录即可。
 
-### 3. 写配置
+### 3. 配置插件（推荐在 DSH 图形界面中直接配置）
 
-向 `~/.dsh/profiles/desktop/cordis.patch.yml` 追加（键名与 `src/config.js` 的 `DEFAULT_CONFIG` 一致）：
+重启 DSH 后，打开 DeepSeek Harness 的 **设置 → 远程桥接**，即可在原生图形界面中直接配置并实时热生效（无需手动修改 YAML）：
 
-```yaml
-- id: remote-bridge
-  name: dsh-remote-bridge
-  config:
-    serverUrl: 'wss://relay.example.com:58443/api/v1/attach'
-    connectorToken: '<connector token>'
-    deviceId: 'home-pc'
-    deviceName: 'home-pc'
-    tlsCaFile: '/etc/dsh-remote-bridge/ca.crt'
-    autoConnect: true
-    reconnect: true
-    heartbeatMs: 30000
-    approvalTimeoutMs: 90000
-    allowedSessions: []
-    hideArchivedSessions: true
-    allowInsecure: false
-    logLevel: info
-    debugLog: '/tmp/dsh-remote-bridge.log'
-```
-
-- `serverUrl` 必须是中继的 attach 端点；写成 `https://` 或 `http://` 会被自动改写为 `wss://` / `ws://`。
-- `tlsCaFile` 指向签发中继证书的 CA（PEM），放在 DSH 进程可读的位置；插件在拨号前会把它并入进程信任库。
-- `connectorToken` 是密钥：也可以不写进文件，改用环境变量 `DSH_REMOTE_BRIDGE_TOKEN`（环境变量优先于此项）。
-- 任何键都可以用对应的 `DSH_REMOTE_BRIDGE_*` 环境变量覆盖，见下方「配置」。
-- `debugLog` 指向一个 DSH 进程**可写**的文件，插件才会写诊断日志；写入失败会被静默忽略。
-
-> Windows: 路径写 Windows 形式，例如 `tlsCaFile: 'D:\dsh-remote-bridge\certs\ca.crt'`（单引号内反斜杠是字面量）。
+- **连接方式与证书模式**（`tlsMode`）：支持 **公网正规证书 (`public`)**、**自签 / 私有 CA (`self-signed`)**、**明文 HTTP / WS (`http`，仅内网调试)**；自签模式下支持直接粘贴 CA PEM 内容（`tlsCaPem`）、指定 CA 文件路径（`tlsCaFile`）或开启跳过证书校验（`allowInsecureTls`）。
+- **中继与设备身份**：填写 `serverUrl`、`connectorToken`、`deviceId`、`deviceName`。
+- 仍兼容向 `~/.dsh/profiles/desktop/cordis.patch.yml` 写配置或使用 `DSH_REMOTE_BRIDGE_*` 环境变量覆盖；若需要浏览器独立配置页，也可将 `configUiEnabled` 设为 `true`（默认监听 `127.0.0.1:18443`）。
 
 ### 4. 重启 DSH
 
@@ -143,8 +119,12 @@ profile patch 的 `config:` 与同名环境变量可二选一或并用（**环�
 | `approvalTimeoutMs` | `DSH_REMOTE_BRIDGE_APPROVAL_TIMEOUT_MS` | `90000` | 等手机作答的上限，超时后回落桌面应答器；**最小 1000** |
 | `allowedSessions` | `DSH_REMOTE_BRIDGE_ALLOWED_SESSIONS` | `[]` | 会话白名单（数组，或逗号分隔字符串）。空 = 全部放行；同时作用于 op 目标与审批 / 提问的转发 |
 | `hideArchivedSessions` | `DSH_REMOTE_BRIDGE_HIDE_ARCHIVED_SESSIONS` | `true` | 把已归档会话从 `session.list` 里剔掉；设 `false` 可重新列出 |
-| `allowInsecure` | `DSH_REMOTE_BRIDGE_ALLOW_INSECURE` | `false` | 允许 `ws://`。**仅本地开发**：令牌会明文传输，启动时打印一条 WARNING |
+| `tlsMode` | `DSH_REMOTE_BRIDGE_TLS_MODE` | 自动推断 | `public`（公网 CA）/ `self-signed`（自签）/ `http`（明文） |
+| `allowInsecure` | `DSH_REMOTE_BRIDGE_ALLOW_INSECURE` | `false` | 允许 `ws://`（`tlsMode=http` 时自动启用）。**仅本地开发** |
+| `allowInsecureTls` | `DSH_REMOTE_BRIDGE_ALLOW_INSECURE_TLS` | `false` | 跳过 TLS 证书校验（仅临时自签测试用） |
 | `tlsCaFile` | `DSH_REMOTE_BRIDGE_TLS_CA_FILE` | 空 | 签发中继证书的 CA（PEM 文件路径） |
+| `tlsCaPem` | `DSH_REMOTE_BRIDGE_TLS_CA_PEM` | 空 | 直接粘贴的自签 CA PEM 证书内容 |
+| `configUiEnabled` | `DSH_REMOTE_BRIDGE_CONFIG_UI_ENABLED` | `false` | 是否额外启动本地独立 Web 配置中心（`127.0.0.1:18443`） |
 | `logLevel` | `DSH_REMOTE_BRIDGE_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` / `silent` |
 | `debugLog` | `DSH_REMOTE_BRIDGE_DEBUG_LOG` | 空（关） | 诊断日志文件路径；**默认关** |
 
@@ -173,7 +153,7 @@ profile patch 的 `config:` 与同名环境变量可二选一或并用（**环�
 
 ```bash
 cd /opt/dsh-remote-bridge
-node --test                      # 155 个用例，8 个测试文件
+node --test                      # 158 个用例（157 passed, 1 skipped），9 个测试文件
 node --test test/ops.test.js     # 单个文件
 npm test                         # 等价（零依赖，无需 npm install）
 ```
@@ -182,7 +162,9 @@ npm test                         # 等价（零依赖，无需 npm install）
 
 | 路径 | 内容 |
 |---|---|
-| `src/index.js` | 插件入口：配置校验、启动与释放 |
+| `src/index.js` | 插件入口：导出 DSH 原生 `Config` schema、配置校验、启动与释放 |
+| `src/client.js` | DSH 前端设置页插件：在「设置 → 远程桥接」注册图形化配置面板 |
+| `src/web-ui.js` | 可选的零依赖本地独立 Web 配置中心 |
 | `src/bridge.js` | 把传输、op 表、事件扇出、审批与撤回装成一个可释放的整体 |
 | `src/link.js` | 出站 WSS：拨号、`hello`、心跳、退避重连、运行时 CA 信任 |
 | `src/protocol.js` | 协议常量：`PROTOCOL_VERSION`、帧编解码、**op 白名单**、topic、错误码、闭码 |
@@ -192,7 +174,7 @@ npm test                         # 等价（零依赖，无需 npm install）
 | `src/desktop-withdraw.js` | 手机先答时结算桌面那条待答请求，使桌面弹窗自行消失 |
 | `src/config.js` | 配置解析与校验（profile `config:` + `DSH_REMOTE_BRIDGE_*`） |
 | `src/log.js`、`src/debug-log.js` | 分级控制台日志；可选的诊断文件日志 |
-| `test/` | 8 个测试文件，155 个用例 |
+| `test/` | 9 个测试文件，158 个用例 |
 | `tools/simulate.mjs` | 用桩上下文把真实插件挂到真实中继上（脱离 DSH 联调 / 验收） |
 | `tools/fake-ctx.mjs` | 桩 `ctx` 与 WebSocket 替身，供测试与模拟器使用 |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | 线协议、帧类型与 op 契约 |
