@@ -123,6 +123,7 @@ export function createLink({
   let state = LinkState.IDLE;
   let attempt = 0;
   let terminalReason = null;
+  let permanentStop = false;
   let reconnectTimer = null;
   let heartbeatTimer = null;
   let lastRxAt = 0;
@@ -221,7 +222,7 @@ export function createLink({
   }
 
   function scheduleReconnect() {
-    if (stopped || terminalReason) return;
+    if (stopped || permanentStop) return;
     if (!config.reconnect) {
       setState(LinkState.IDLE);
       return;
@@ -300,6 +301,8 @@ export function createLink({
       if (frame.t === 'welcome') {
         welcomeFrame = frame;
         attempt = 0;
+        terminalReason = null;
+        permanentStop = false;
         setState(LinkState.READY);
         scheduleHeartbeat();
         log.info(
@@ -311,6 +314,13 @@ export function createLink({
       if (frame.t === 'bye') {
         terminalReason = `relay refused the session: ${frame.code} — ${frame.message}`;
         log.error(terminalReason);
+        if (
+          frame.code === 'unauthorized' ||
+          frame.code === 'version_mismatch' ||
+          (frame.code === 'replaced' && !config.reconnectOnReplaced)
+        ) {
+          permanentStop = true;
+        }
         return;
       }
       emit('frame', frame);
@@ -364,6 +374,7 @@ export function createLink({
     if (!stopped && (state === LinkState.CONNECTING || state === LinkState.READY)) return;
     stopped = false;
     terminalReason = null;
+    permanentStop = false;
     attempt = 0;
     connect();
   }

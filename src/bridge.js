@@ -102,7 +102,13 @@ export function createBridge({
   });
 
   const emitEvent = async (topic, payload) => {
-    link.send(evtFrame(topic, payload));
+    const safePayload =
+      payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? payload
+        : payload == null
+          ? {}
+          : { value: payload };
+    link.send(evtFrame(topic, safePayload));
   };
   events.setSender(emitEvent);
   approvals.setSender(emitEvent);
