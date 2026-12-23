@@ -188,4 +188,4 @@ npm test                         # 等价（零依赖，无需 npm install）
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
+MIT + NO CLAUDE (MITNC-1.0)，见 [LICENSE](LICENSE)。
